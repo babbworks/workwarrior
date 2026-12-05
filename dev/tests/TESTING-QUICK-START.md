@@ -34,21 +34,39 @@ See `dev/tests/CLAUDE.md` for baseline failure list and per-file counts.
    - Can be public or private
    - No need to initialize with README
 
-4. **Activate Test Profile**
+4. **Activate a dedicated test profile**
    ```bash
    source bin/ww
    p-test-profile  # Or create new: ww profile create test-profile
    ```
+
+   Confirm the exact profile directory before starting the integration runner:
+
+   ```bash
+   export WORKWARRIOR_TEST_PROFILE_CONFIRM="$WORKWARRIOR_BASE"
+   ```
+
+Before running, confirm `TASKRC="$WORKWARRIOR_BASE/.taskrc"` and
+`TASKDATA="$WORKWARRIOR_BASE/.task"`. The runner refuses if either path does
+not match the confirmed test profile and invokes this checkout's sync service.
 
 ## Run Automated Tests
 
 ```bash
 # Set test repository
 export GITHUB_TEST_REPO="username/taskwarrior-sync-test"
+export GITHUB_TEST_REPO_CONFIRM="$GITHUB_TEST_REPO"
+export GITHUB_TEST_ALLOW_MUTATIONS=YES
 
 # Run all tests
 ./dev/tests/run-integration-tests.sh
 ```
+
+The integration runner creates and edits issues in the selected repository, then
+deletes only issues and tasks recorded as created during that run. It requires
+the explicit mutation opt-in and exact repository/profile confirmations above.
+Use a disposable test repository and a newly created profile; never point it at
+production issue data.
 
 ## Manual Testing
 

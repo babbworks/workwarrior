@@ -23,6 +23,7 @@ setup() {
     source "${BATS_TEST_DIRNAME}/../../lib/field-mapper.sh"
     source "${BATS_TEST_DIRNAME}/../../lib/sync-detector.sh"
     source "${BATS_TEST_DIRNAME}/../../lib/github-api.sh"
+    source "${BATS_TEST_DIRNAME}/../../lib/config-loader.sh"
 }
 
 teardown() {
@@ -61,16 +62,25 @@ _valid_github_state() {
     echo '{"title":"Test issue","state":"OPEN","labels":[],"comments":[],"comment_count":0}'
 }
 
+# Create a minimal PATH with the commands needed by these checks but without gh.
+# Avoid relying on host-wide /usr/bin availability, which may include gh.
+_make_no_gh_path() {
+    local path_dir="$1"
+    mkdir -p "${path_dir}"
+    ln -sf "$(command -v bash)" "${path_dir}/bash"
+    ln -sf "$(command -v jq)" "${path_dir}/jq"
+}
+
 # ============================================================================
 # check_gh_cli
 # ============================================================================
 
 @test "check_gh_cli: fails when gh is not installed" {
     local no_gh_dir="${BATS_TEST_TMPDIR}/no-gh-$$"
-    mkdir -p "${no_gh_dir}"
-    # Temporarily replace PATH so gh is not found (keep /usr/bin and /bin for jq etc.)
+    _make_no_gh_path "${no_gh_dir}"
+    # Temporarily replace PATH with only the explicit test dependencies.
     local saved_path="$PATH"
-    export PATH="${no_gh_dir}:/usr/bin:/bin"
+    export PATH="${no_gh_dir}"
     run check_gh_cli
     export PATH="$saved_path"
     assert_failure
@@ -116,16 +126,166 @@ _valid_github_state() {
 @test "github_get_issue: returns issue data on success" {
     local issue_json='{"number":42,"title":"Test","state":"OPEN","labels":[],"comments":[],"url":"https://github.com/o/r/issues/42"}'
     # Mock gh auth status (succeeds) and gh issue view (returns JSON)
+    export GH_ARGS_LOG="${BATS_TEST_TMPDIR}/gh-args.log"
     cat > "${_WW_MOCK_BIN}/gh" << 'EOF'
 #!/usr/bin/env bash
-# Both "gh auth status" and "gh issue view" succeed
-echo '{"number":42,"title":"Test","state":"OPEN","labels":[],"comments":[],"url":"https://github.com/o/r/issues/42"}'
+# Simulate old gh JSON fields plus the REST issue response.
+printf '%s\n' "$*" >> "$GH_ARGS_LOG"
+if [[ "$1" == "api" ]]; then
+  echo '{"state_reason":"not_planned"}'
+else
+  echo '{"number":42,"title":"Test","state":"CLOSED","labels":[],"comments":[],"url":"https://github.com/o/r/issues/42"}'
+fi
 exit 0
 EOF
     chmod +x "${_WW_MOCK_BIN}/gh"
     run github_get_issue "owner/repo" "42"
     assert_success
     assert_output --partial '"number":42'
+    assert_output --partial '"stateReason":"NOT_PLANNED"'
+    run grep -E -- '--json .*stateReason' "${GH_ARGS_LOG}"
+    assert_failure
+    run grep -F 'api repos/owner/repo/issues/42' "${GH_ARGS_LOG}"
+    assert_success
+}
+
+@test "config rejects conflict policies the sync engine does not implement" {
+    mkdir -p "${WORKWARRIOR_BASE}/.config/github-sync"
+    cat > "${WORKWARRIOR_BASE}/.config/github-sync/config.sh" <<'EOF'
+GITHUB_SYNC_CONFLICT_STRATEGY="manual"
+EOF
+    run load_github_sync_config
+    assert_failure
+    assert_output --partial "Only 'last_write_wins' is implemented"
+}
+
+@test "conflict strategy stays fail-closed when broad config validation is disabled" {
+    mkdir -p "${WORKWARRIOR_BASE}/.config/github-sync"
+    cat > "${WORKWARRIOR_BASE}/.config/github-sync/config.sh" <<'EOF'
+GITHUB_SYNC_CONFLICT_STRATEGY="manual"
+GITHUB_VALIDATE_ON_LOAD="false"
+EOF
+    run load_github_sync_config
+    assert_failure
+    assert_output --partial "Only 'last_write_wins' is implemented"
+}
+
+@test "UDA map fingerprint is stable and detects overlapping label/body ownership" {
+    local initial changed
+    initial=$(uda_map_fingerprint)
+    changed=$(uda_map_fingerprint)
+    assert_equal "${initial}" "${changed}"
+
+    export BODY_UDA_MAP="${BATS_TEST_TMPDIR}/body-map.yaml"
+    export LABEL_UDA_MAP="${BATS_TEST_TMPDIR}/label-map.yaml"
+    printf '%s\n' 'goals: Goals' > "${BODY_UDA_MAP}"
+    printf '%s\n' 'goals: goal' > "${LABEL_UDA_MAP}"
+    run uda_map_fingerprint
+    assert_failure
+    assert_output --partial "mapped to both"
+}
+
+@test "rebaseline requires explicit acknowledgement and only refreshes comparison state" {
+    source "${BATS_TEST_DIRNAME}/../../services/custom/github-sync.sh" 2>/dev/null || true
+    task() { echo "task-uuid"; }
+    get_sync_state() { echo '{"github_issue":"42","github_repo":"owner/repo"}'; }
+    tw_get_task() { echo '{"uuid":"task-uuid","description":"task","status":"pending","tags":[],"annotations":[]}'; }
+    github_get_issue() { echo '{"number":42,"title":"issue","state":"OPEN","labels":[],"comments":[],"url":"https://github.com/owner/repo/issues/42"}'; }
+    save_sync_state() { printf '%s\n' "$*" > "${BATS_TEST_TMPDIR}/rebaseline-save"; }
+
+    run cmd_rebaseline 42
+    assert_failure
+    assert_output --partial "pass --accept-current-state"
+    [ ! -e "${BATS_TEST_TMPDIR}/rebaseline-save" ]
+
+    run cmd_rebaseline 42 --accept-current-state
+    assert_success
+    assert_output --partial "neither side was changed"
+    [ -f "${BATS_TEST_TMPDIR}/rebaseline-save" ]
+}
+
+@test "ww issues routes the rebaseline command to the GitHub sync service" {
+    local fake_base="${BATS_TEST_TMPDIR}/fake-ww"
+    mkdir -p "${fake_base}/bin" "${fake_base}/services/custom" "${fake_base}/lib"
+    cp "${BATS_TEST_DIRNAME}/../../bin/ww" "${fake_base}/bin/ww"
+    cat > "${fake_base}/services/custom/github-sync.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$ROUTE_LOG"
+EOF
+    chmod +x "${fake_base}/services/custom/github-sync.sh"
+    export ROUTE_LOG="${BATS_TEST_TMPDIR}/route.log"
+    run env WW_BASE="${fake_base}" WORKWARRIOR_BASE="${WORKWARRIOR_BASE}" WARRIOR_PROFILE=test \
+        bash "${fake_base}/bin/ww" issues rebaseline 42 --accept-current-state
+    assert_success
+    run cat "${ROUTE_LOG}"
+    assert_output "rebaseline 42 --accept-current-state"
+}
+
+@test "github_get_issue fails closed when REST closure-reason fetch fails" {
+    cat > "${_WW_MOCK_BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "auth status" ]]; then exit 0; fi
+if [[ "$1 $2" == "issue view" ]]; then
+  echo '{"number":42,"title":"Closed","state":"CLOSED","labels":[],"comments":[]}'
+  exit 0
+fi
+echo 'REST unavailable' >&2
+exit 1
+EOF
+    chmod +x "${_WW_MOCK_BIN}/gh"
+    run github_get_issue owner/repo 42
+    assert_failure
+    assert_output --partial "Failed to fetch issue closure reason"
+}
+
+@test "github_list_issue_comments: follows all REST pages" {
+    cat > "${_WW_MOCK_BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "auth status" ]]; then exit 0; fi
+if [[ "$1" == "api" && "$2" == *"page=1" ]]; then
+    seq 1 100 | jq -Rn '[inputs | {databaseId: .}]'
+    exit 0
+fi
+if [[ "$1" == "api" && "$2" == *"page=2" ]]; then
+    echo '[{"databaseId":101},{"databaseId":102}]'
+    exit 0
+fi
+exit 9
+EOF
+    chmod +x "${_WW_MOCK_BIN}/gh"
+    run github_list_issue_comments owner/repo 42
+    assert_success
+    assert_equal 102 "$(echo "${output}" | jq 'length')"
+    assert_equal 102 "$(echo "${output}" | jq '.[-1].databaseId')"
+}
+
+@test "detect_new_comments selects by stable ID rather than list position" {
+    github_list_issue_comments() {
+        echo '[{"databaseId":1,"body":"old"},{"databaseId":3,"body":"new"}]'
+    }
+    run detect_new_comments owner/repo 42 '["1","2"]'
+    assert_success
+    assert_equal '[{"databaseId":3,"body":"new"}]' "${output}"
+}
+
+@test "github_update_issue: edits title and uses supported close transition command" {
+    export GH_CALL_LOG="${BATS_TEST_TMPDIR}/gh-call-log"
+    cat > "${_WW_MOCK_BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_CALL_LOG"
+if [[ "$1 $2" == "auth status" ]]; then exit 0; fi
+if [[ "$1 $2" == "issue view" ]]; then echo OPEN; exit 0; fi
+exit 0
+EOF
+    chmod +x "${_WW_MOCK_BIN}/gh"
+
+    run github_update_issue owner/repo 42 "A title with spaces" CLOSED
+    assert_success
+    run cat "${GH_CALL_LOG}"
+    assert_output --partial "issue edit 42 --repo owner/repo --title A title with spaces"
+    assert_output --partial "issue view 42 --repo owner/repo --json state --jq .state"
+    assert_output --partial "issue close 42 --repo owner/repo"
+    refute_output --partial "--state"
 }
 
 # ============================================================================
@@ -270,9 +430,9 @@ EOF
 @test "sync_preflight: fails with [not-installed] when gh missing" {
     source "${BATS_TEST_DIRNAME}/../../services/custom/github-sync.sh" 2>/dev/null || true
     local no_gh_dir="${BATS_TEST_TMPDIR}/no-gh2-$$"
-    mkdir -p "${no_gh_dir}"
+    _make_no_gh_path "${no_gh_dir}"
     local saved_path="$PATH"
-    export PATH="${no_gh_dir}:/usr/bin:/bin"
+    export PATH="${no_gh_dir}"
     run sync_preflight
     export PATH="${saved_path}"
     assert_failure
@@ -300,9 +460,9 @@ EOF
 
 @test "check_gh_cli: returns exit code 2 when gh not installed" {
     local no_gh_dir="${BATS_TEST_TMPDIR}/no-gh3-$$"
-    mkdir -p "${no_gh_dir}"
+    _make_no_gh_path "${no_gh_dir}"
     local saved_path="$PATH"
-    export PATH="${no_gh_dir}:/usr/bin:/bin"
+    export PATH="${no_gh_dir}"
     run check_gh_cli
     export PATH="${saved_path}"
     assert_equal "2" "${status}"

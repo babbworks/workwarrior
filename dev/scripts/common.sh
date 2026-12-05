@@ -6,7 +6,8 @@ CODEX_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 find_git_root() {
   local dir="$1"
   while [[ "$dir" != "/" ]]; do
-    if [[ -d "$dir/.git" ]]; then
+    # Worktrees use a .git file that points at the shared git directory.
+    if [[ -e "$dir/.git" ]]; then
       echo "$dir"
       return 0
     fi

@@ -547,7 +547,7 @@ tail -10 $WORKWARRIOR_BASE/.task/github-sync/errors.log | jq '.'
 
 ### Q: Do I need bugwarrior?
 
-**A**: No, GitHub two-way sync works independently. However, it coexists with bugwarrior if you have it installed.
+**A**: No. Bugwarrior is a separate one-way importer. A Bugwarrior-created task is not two-way synced unless you explicitly enable Workwarrior sync. Both may use `githubrepo` and `githuburl`; review field ownership and label settings before running both for the same tasks. See the [Bugwarrior integration reference](../../site/reference/lib/bugwarrior-integration.md).
 
 ### Q: How do I stop syncing a task?
 

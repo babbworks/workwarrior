@@ -38,7 +38,9 @@ The conflict window is the period between when the last sync state was saved and
 
 ## Limitations
 
-Last-write-wins is simple and predictable but lossy: the losing side's changes are discarded without merge. For text fields (description, body), this means one side's edits are lost. For status fields (open/closed), it means the more recent state wins regardless of intent.
+The resolver compares TaskWarrior's `modified` timestamp with GitHub's `updatedAt` and selects one whole direction: push the task or pull the issue. Ties choose GitHub. This is simple to explain, but it is lossy: a newer edit on one field can overwrite an independent edit on another field made on the other side. Text edits are not merged, and status recency does not establish user intent. Timestamp parsing is normalized to UTC, but the timestamps still describe two systems' update times rather than a shared causal history. Recover a losing edit from the originating system's history when possible.
+
+`last_write_wins` is the only implemented strategy. The loader rejects other configured values rather than silently applying last-write-wins. A manual conflict queue and field-level merge are future work; until those exist, operators should sync frequently and review conflicts from the conflict log.
 
 A future improvement (not yet planned) would be field-level merge for text fields.
 

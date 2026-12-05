@@ -10,7 +10,7 @@ Bidirectional synchronization between TaskWarrior tasks and GitHub issues.
 ✅ **Error Handling** - Interactive correction for validation errors  
 ✅ **Batch Operations** - Sync multiple tasks at once  
 ✅ **Profile Isolation** - Each profile has independent sync state  
-✅ **Bugwarrior Compatible** - Works alongside existing bugwarrior setup  
+⚠️ **Separate Sync Paths** - Bugwarrior imports one-way; Workwarrior GitHub sync is separately enabled per task. Review shared `githubrepo`/`githuburl` ownership and label settings before using both paths for the same task set.
 
 ## Quick Start
 

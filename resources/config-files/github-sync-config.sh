@@ -18,11 +18,11 @@ GITHUB_DEFAULT_REPO="${GITHUB_DEFAULT_REPO:-}"
 # ============================================================================
 
 # Conflict resolution strategy
-# Options:
-#   - last_write_wins: Use the most recently modified version (default)
-#   - github_wins: Always prefer GitHub state in conflicts
-#   - task_wins: Always prefer TaskWarrior state in conflicts
-#   - manual: Prompt user for each conflict (future feature)
+# Only implemented strategy:
+#   - last_write_wins: Use the most recently modified side (default).
+# Unsupported values stop sync; they never silently fall back to a write policy.
+# Older guide examples use GITHUB_SYNC_CONFLICT_STRATEGY; the loader accepts it
+# as an alias for this canonical setting.
 GITHUB_SYNC_STRATEGY="${GITHUB_SYNC_STRATEGY:-last_write_wins}"
 
 # ============================================================================

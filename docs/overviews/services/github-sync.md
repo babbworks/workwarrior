@@ -7,7 +7,7 @@
 
 ## Role
 
-CLI interface for the GitHub two-way sync engine. Routes `ww issues push/pull/sync/enable/disable/status` commands. Runs `sync_preflight()` before any operation that touches GitHub.
+CLI interface for the GitHub two-way sync engine. Routes `ww issues push/pull/sync/enable/disable/status/rebaseline` commands. Runs `sync_preflight()` before any operation that touches GitHub.
 
 ---
 
@@ -46,6 +46,11 @@ Calls `sync_task_bidirectional()` (single) or `sync_all_tasks()` via `lib/sync-b
 **`cmd_status()`**  
 Lists all synced tasks with their linked GitHub issue, repo, and last sync time.
 
+**`cmd_rebaseline(task_id, --accept-current-state)`**
+Fetches the current task and linked issue, then saves a new comparison baseline
+without writing either system. The explicit flag requires the operator to
+review both sides first. Use this for a missing or stale mapping fingerprint.
+
 ---
 
 ## Entry Point
@@ -56,7 +61,7 @@ main()
   → init_github_sync_config()
   → init_logging()
   → rotate_logs()
-  → case "$command" in enable|disable|push|pull|sync|status
+  → case "$command" in enable|disable|push|pull|sync|status|rebaseline
 ```
 
 `enable` calls `sync_preflight()` directly. `push`/`pull`/`sync` call it unless `--dry-run` is set.

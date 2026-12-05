@@ -547,11 +547,18 @@ tail -10 $WORKWARRIOR_BASE/.task/github-sync/errors.log | jq '.'
 
 ### Q: Do I need bugwarrior?
 
-**A**: No, GitHub two-way sync works independently. However, it coexists with bugwarrior if you have it installed.
+**A**: No. Bugwarrior is a separate one-way importer. A Bugwarrior-created task is not two-way synced unless you explicitly enable Workwarrior sync. Both may use `githubrepo` and `githuburl`; review field ownership and label settings before running both for the same tasks. See [Bugwarrior integration](../../reference/lib/bugwarrior-integration.md).
 
 ### Q: How do I stop syncing a task?
 
 **A**: Use `i disable-sync <task-id>`. This preserves GitHub metadata but stops syncing.
+
+### Q: What if my UDA mapping changed or sync reports a stale mapping baseline?
+
+**A**: Review the task and linked issue on both sides, then run
+`ww issues rebaseline <task-id> --accept-current-state`. This refreshes the
+comparison snapshot without changing either system. Do not use it to hide an
+unresolved conflict.
 
 ### Q: Can I sync tasks from different profiles to the same repository?
 

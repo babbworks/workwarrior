@@ -20,7 +20,7 @@ lib/conflict-resolver.sh            Last-write-wins conflict resolution
 lib/annotation-sync.sh              TW annotations ↔ GitHub comments
 lib/field-mapper.sh                 Field translation between TW and GitHub formats
 lib/error-handler.sh                GitHub-specific error classification and recovery
-lib/bugwarrior-integration.sh       Coexistence with bugwarrior one-way pull
+lib/bugwarrior-integration.sh       Detection of Bugwarrior-imported GitHub tasks for explicit-link warnings
 ```
 
 ---

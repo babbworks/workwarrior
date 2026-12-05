@@ -4,6 +4,12 @@
 
 This guide walks you through comprehensive integration testing of the GitHub two-way sync feature with a real GitHub repository. These tests validate the complete end-to-end functionality.
 
+The automated runner creates and edits GitHub issues. It requires explicit
+mutation opt-in plus exact repository and profile confirmations, and deletes
+only issue numbers and task UUIDs it recorded as created during that run. It
+does not sweep existing resources by a shared test label. If interrupted between
+creation and recording, inspect the dedicated test repo/profile for leftovers.
+
 ## Prerequisites
 
 ### Required Setup
@@ -25,12 +31,26 @@ This guide walks you through comprehensive integration testing of the GitHub two
    p-test-profile  # Or create a new test profile
    ```
 
-4. **Clean Test Environment**
+4. **Use a newly created, dedicated profile.** The runner records and deletes
+   only Taskwarrior tasks it creates during the current run. Do not clear an
+   existing profile to prepare for testing.
+
+   The runner requires `TASKRC` to equal `$WORKWARRIOR_BASE/.taskrc` and
+   `TASKDATA` to equal `$WORKWARRIOR_BASE/.task`. This prevents a confirmed
+   Workwarrior profile from accidentally using another Taskwarrior database.
+
+5. **Enable the explicit mutation guard** after confirming the profile and
+   disposable GitHub test repository:
    ```bash
-   # Clear any existing test tasks
-   task rc.confirmation=off status:pending delete
-   task rc.confirmation=off status:completed delete
+   export GITHUB_TEST_REPO="username/taskwarrior-sync-test"
+   export GITHUB_TEST_REPO_CONFIRM="$GITHUB_TEST_REPO"
+   export GITHUB_TEST_ALLOW_MUTATIONS=YES
+   export WORKWARRIOR_TEST_PROFILE_CONFIRM="$WORKWARRIOR_BASE"
    ```
+
+The runner invokes the GitHub sync service from this checkout directly, so the
+code under test is the current review branch rather than whichever version is
+installed for normal `ww` use.
 
 ## Test Suite
 

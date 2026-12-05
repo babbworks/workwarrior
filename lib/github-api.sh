@@ -43,10 +43,10 @@ github_get_issue() {
     
     check_gh_cli || return 1
     
-    local issue_data
+    local issue_data state_data state_reason
     issue_data=$(gh issue view "${issue_number}" \
         --repo "${repo}" \
-        --json number,title,state,stateReason,labels,comments,createdAt,updatedAt,closedAt,url,author \
+        --json number,title,body,state,labels,comments,createdAt,updatedAt,closedAt,url,author \
         2>&1)
 
     local exit_code=$?
@@ -66,9 +66,59 @@ github_get_issue() {
         fi
         return 1
     fi
+
+    # Older gh schemas (including 2.23.0) do not expose stateReason as an
+    # `issue view --json` field. Read the REST issue field and normalize it to
+    # the GraphQL-style enum consumed by the sync mapper.
+    state_data=$(gh api "repos/${repo}/issues/${issue_number}" 2>&1) || {
+        echo "Error: Failed to fetch issue closure reason: ${state_data}" >&2
+        return 1
+    }
+    state_reason=$(echo "${state_data}" | jq -r '.state_reason // ""' 2>/dev/null) || {
+        echo "Error: GitHub REST issue response did not contain valid JSON" >&2
+        return 1
+    }
+    state_reason=$(printf '%s' "${state_reason}" | tr '[:lower:]-' '[:upper:]_')
+    issue_data=$(echo "${issue_data}" | jq -c --arg stateReason "${state_reason}" '. + {stateReason: $stateReason}') || {
+        echo "Error: Could not add closure reason to GitHub issue response" >&2
+        return 1
+    }
     
     echo "${issue_data}"
     return 0
+}
+
+# Fetch every issue comment through GitHub REST pagination. `gh issue view`
+# exposes a bounded comments connection; stable-ID sync must not assume that
+# one response contains the full comment history.
+github_list_issue_comments() {
+    local repo="$1" issue_number="$2"
+    [[ -n "${repo}" && -n "${issue_number}" ]] || {
+        echo "Error: repo and issue_number required" >&2
+        return 1
+    }
+    check_gh_cli || return 1
+
+    local page=1 page_data all_comments='[]' count
+    while (( page <= 10000 )); do
+        page_data=$(gh api "repos/${repo}/issues/${issue_number}/comments?per_page=100&page=${page}" 2>&1) || {
+            echo "Error: Failed to fetch issue comments: ${page_data}" >&2
+            return 1
+        }
+        if ! echo "${page_data}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            echo "Error: GitHub comments response was not a JSON array" >&2
+            return 1
+        fi
+        all_comments=$(jq -cn --argjson all "${all_comments}" --argjson page "${page_data}" '$all + $page') || return 1
+        count=$(echo "${page_data}" | jq 'length') || return 1
+        (( count < 100 )) && break
+        (( page += 1 ))
+    done
+    (( page <= 10000 )) || {
+        echo "Error: GitHub comment pagination exceeded the safety limit" >&2
+        return 1
+    }
+    echo "${all_comments}"
 }
 
 # Update issue title and state
@@ -88,21 +138,15 @@ github_update_issue() {
     
     check_gh_cli || return 1
     
-    local args=()
-    
-    # Add title if provided
-    if [[ -n "${title}" ]]; then
-        args+=(--title "${title}")
-    fi
-    
-    # Add state if provided
+    local desired_state=""
+    # Validate the requested transition before applying a possible title edit.
     if [[ -n "${state}" ]]; then
         case "${state}" in
             OPEN|open)
-                args+=(--state open)
+                desired_state="OPEN"
                 ;;
             CLOSED|closed)
-                args+=(--state closed)
+                desired_state="CLOSED"
                 ;;
             *)
                 echo "Error: Invalid state '${state}'. Must be OPEN or CLOSED" >&2
@@ -111,24 +155,42 @@ github_update_issue() {
         esac
     fi
     
-    if [[ ${#args[@]} -eq 0 ]]; then
+    if [[ -z "${title}" && -z "${desired_state}" ]]; then
         echo "Error: No updates specified (title or state required)" >&2
         return 1
     fi
-    
-    local result
-    result=$(gh issue edit "${issue_number}" \
-        --repo "${repo}" \
-        "${args[@]}" \
-        2>&1)
-    
-    local exit_code=$?
-    
-    if [[ ${exit_code} -ne 0 ]]; then
-        echo "Error: Failed to update issue: ${result}" >&2
-        return 1
+
+    if [[ -n "${title}" ]]; then
+        local edit_result
+        edit_result=$(gh issue edit "${issue_number}" --repo "${repo}" --title "${title}" 2>&1) || {
+            echo "Error: Failed to update issue title: ${edit_result}" >&2
+            return 1
+        }
     fi
-    
+
+    if [[ -n "${desired_state}" ]]; then
+        local current_state
+        current_state=$(gh issue view "${issue_number}" --repo "${repo}" --json state --jq '.state' 2>&1) || {
+            echo "Error: Failed to read issue state before transition: ${current_state}" >&2
+            return 1
+        }
+        current_state="${current_state^^}"
+        if [[ "${current_state}" != "${desired_state}" ]]; then
+            local transition_result
+            if [[ "${desired_state}" == "CLOSED" ]]; then
+                transition_result=$(gh issue close "${issue_number}" --repo "${repo}" 2>&1) || {
+                    echo "Error: Failed to close issue: ${transition_result}" >&2
+                    return 1
+                }
+            else
+                transition_result=$(gh issue reopen "${issue_number}" --repo "${repo}" 2>&1) || {
+                    echo "Error: Failed to reopen issue: ${transition_result}" >&2
+                    return 1
+                }
+            fi
+        fi
+    fi
+
     return 0
 }
 
@@ -272,5 +334,67 @@ github_ensure_label() {
         return 1
     fi
     
+    return 0
+}
+
+# Replace only Workwarrior's marked metadata block in an issue body.
+# Input: repo, issue_number, metadata_block, current_body
+# Returns: 0 on success, 1 on failure
+github_update_issue_body() {
+    local repo="$1"
+    local issue_number="$2"
+    local metadata_block="$3"
+    local current_body="$4"
+
+    if [[ -z "${repo}" || -z "${issue_number}" ]]; then
+        echo "Error: repo and issue_number required" >&2
+        return 1
+    fi
+    check_gh_cli || return 1
+
+    local start='<!-- ww-metadata -->'
+    local end='<!-- /ww-metadata -->'
+    local new_body="${current_body}"
+    local starts=0 ends=0
+    [[ "${current_body}" == *"${start}"* ]] && starts=1
+    [[ "${current_body}" == *"${end}"* ]] && ends=1
+    if [[ ${starts} -ne ${ends} ]]; then
+        echo "Error: Issue body has an incomplete Workwarrior metadata block; refusing to overwrite it" >&2
+        return 1
+    fi
+    if [[ ${starts} -eq 1 ]]; then
+        local before="${current_body%%${start}*}"
+        local after_start="${current_body#*${start}}"
+        if [[ "${after_start}" != *"${end}"* ]]; then
+            echo "Error: Issue body has an incomplete Workwarrior metadata block; refusing to overwrite it" >&2
+            return 1
+        fi
+        local after="${after_start#*${end}}"
+        if [[ "${after}" == *"${start}"* || "${before}" == *"${end}"* ]]; then
+            echo "Error: Issue body has multiple Workwarrior metadata blocks; refusing to overwrite them" >&2
+            return 1
+        fi
+        if [[ -n "${metadata_block}" ]]; then
+            new_body="${before}${metadata_block}${after}"
+        else
+            new_body="${before}${after}"
+        fi
+    elif [[ -n "${metadata_block}" ]]; then
+        [[ -n "${new_body}" && "${new_body}" != *$'\n' ]] && new_body+=$'\n'
+        [[ -n "${new_body}" ]] && new_body+=$'\n'
+        new_body+="${metadata_block}"
+    else
+        return 0
+    fi
+
+    [[ "${new_body}" == "${current_body}" ]] && return 0
+
+    local result
+    result=$(gh issue edit "${issue_number}" --repo "${repo}" --body "${new_body}" 2>&1)
+    local exit_code=$?
+    if [[ ${exit_code} -ne 0 ]]; then
+        echo "Error: Failed to update issue body: ${result}" >&2
+        return 1
+    fi
     return 0
 }

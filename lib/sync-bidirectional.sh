@@ -28,12 +28,14 @@ sync_task_bidirectional() {
     
     # Get sync state
     local state
-    state=$(get_sync_state "${task_uuid}")
+    state=$(get_sync_state "${task_uuid}") || state=""
     
     if [[ -z "${state}" ]]; then
         echo "Error: Task ${task_uuid:0:8} is not synced" >&2
         return 1
     fi
+
+    assert_uda_map_baseline_matches "${state}" || return 1
     
     local issue_number repo
     issue_number=$(echo "${state}" | jq -r '.github_issue // ""')
@@ -97,14 +99,22 @@ sync_task_bidirectional() {
             echo "⚠ Conflict detected - resolving..." >&2
             
             local resolution
-            resolution=$(resolve_conflict_last_write_wins "${task_uuid}" "${task_data}" "${github_data}")
+            resolution=$(resolve_conflict_last_write_wins "${task_uuid}" "${task_data}" "${github_data}") || {
+                echo "Error: Conflict resolution failed for task ${task_uuid:0:8}; no side was selected" >&2
+                return 1
+            }
             
             # Log conflict resolution
             local task_modified github_updated
             task_modified=$(echo "${task_data}" | jq -r '.modified // ""')
             github_updated=$(echo "${github_data}" | jq -r '.updatedAt // ""')
             
-            log_conflict_resolution "${task_uuid}" "last_write_wins" "${resolution}" "${task_modified}" "${github_updated}"
+            local winner="github"
+            [[ "${resolution}" == "push" ]] && winner="task"
+            log_conflict_resolution "${task_uuid}" "last_write_wins" "${winner}" "${task_modified}" "${github_updated}" || {
+                echo "Error: Failed to record conflict resolution for task ${task_uuid:0:8}" >&2
+                return 1
+            }
             
             case "${resolution}" in
                 push)
@@ -124,7 +134,19 @@ sync_task_bidirectional() {
         none)
             # No changes - still sync annotations/comments
             echo "No field changes detected, syncing annotations/comments..." >&2
-            sync_annotations_bidirectional "${task_uuid}" "${issue_number}" "${repo}"
+            sync_annotations_bidirectional "${task_uuid}" "${issue_number}" "${repo}" || return 1
+            task_data=$(tw_get_task "${task_uuid}") || {
+                echo "Error: Failed to refresh task after annotation sync" >&2
+                return 1
+            }
+            github_data=$(github_get_issue "${repo}" "${issue_number}") || {
+                echo "Error: Failed to refresh issue after annotation sync" >&2
+                return 1
+            }
+            save_sync_state "${task_uuid}" "${task_data}" "${github_data}" "${repo}" || {
+                echo "Error: Failed to save annotation sync state for ${task_uuid:0:8}" >&2
+                return 1
+            }
             echo "✓ Annotations/comments synced" >&2
             return 0
             ;;
@@ -134,7 +156,7 @@ sync_task_bidirectional() {
             ;;
     esac
     
-    return 0
+    return $?
 }
 
 # Sync all tasks bidirectionally
@@ -168,15 +190,17 @@ sync_all_tasks() {
         
         total=$((total + 1))
         
-        # Sync the task
-        if sync_task_bidirectional "${task_uuid}"; then
+        # Execute once; the former conflict-counting pass called the full sync
+        # a second time and could repeat remote writes.
+        local task_output
+        if task_output=$(sync_task_bidirectional "${task_uuid}" 2>&1); then
+            printf '%s\n' "${task_output}" >&2
             success=$((success + 1))
-            
-            # Check if it was a conflict
-            if grep -q "Conflict detected" <<< "$(sync_task_bidirectional "${task_uuid}" 2>&1)"; then
+            if grep -q "Conflict detected" <<< "${task_output}"; then
                 conflicts=$((conflicts + 1))
             fi
         else
+            printf '%s\n' "${task_output}" >&2
             failed=$((failed + 1))
         fi
         
@@ -192,5 +216,5 @@ sync_all_tasks() {
     echo "Conflicts resolved: ${conflicts}" >&2
     echo "" >&2
     
-    return 0
+    [[ ${failed} -eq 0 ]]
 }

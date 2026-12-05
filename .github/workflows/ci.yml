@@ -33,7 +33,7 @@ jobs:
       - name: Install BATS + tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bats taskwarrior
+          sudo apt-get install -y -qq bats taskwarrior hledger
 
       - name: Install Python dependencies
         run: |

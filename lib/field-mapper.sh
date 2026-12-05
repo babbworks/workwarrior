@@ -10,6 +10,58 @@ _FM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LABEL_UDA_MAP="${LABEL_UDA_MAP:-${_FM_DIR}/../config/label-uda-map.yaml}"
 BODY_UDA_MAP="${BODY_UDA_MAP:-${_FM_DIR}/../config/body-uda-map.yaml}"
 
+# Keep the two GitHub representations unambiguous. A UDA written to both labels
+# and the marked body block has no single source of truth on pull.
+validate_uda_map_configuration() {
+    local body_file="${BODY_UDA_MAP}" label_file="${LABEL_UDA_MAP}"
+    [[ -f "${body_file}" && -f "${label_file}" ]] || return 0
+    local body_keys=$'\n' line key
+    while IFS= read -r line; do
+        [[ "${line}" =~ ^[[:space:]]*# || -z "${line//[[:space:]]/}" ]] && continue
+        key="${line%%:*}"; key="${key//[[:space:]]/}"
+        [[ -n "${key}" ]] && body_keys+="${key}"$'\n'
+    done < "${body_file}"
+    while IFS= read -r line; do
+        [[ "${line}" =~ ^[[:space:]]*# || -z "${line//[[:space:]]/}" ]] && continue
+        key="${line%%:*}"; key="${key//[[:space:]]/}"
+        if [[ -n "${key}" && "${body_keys}" == *$'\n'"${key}"$'\n'* ]]; then
+            echo "Error: UDA '${key}' is mapped to both GitHub labels and body metadata" >&2
+            return 1
+        fi
+    done < "${label_file}"
+}
+
+# Fingerprint effective map-file bytes and names. Stored with every sync baseline
+# so a mapping edit cannot silently reinterpret an older baseline.
+uda_map_fingerprint() {
+    validate_uda_map_configuration || return 1
+    {
+        printf 'body-map\0'
+        [[ -f "${BODY_UDA_MAP}" ]] && cat "${BODY_UDA_MAP}"
+        printf '\0label-map\0'
+        [[ -f "${LABEL_UDA_MAP}" ]] && cat "${LABEL_UDA_MAP}"
+    } | {
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum
+        else
+            shasum -a 256
+        fi
+    } | cut -d' ' -f1
+}
+
+assert_uda_map_baseline_matches() {
+    local state_json="$1" expected saved
+    expected=$(uda_map_fingerprint) || {
+        echo "Error: UDA mapping configuration is invalid" >&2
+        return 1
+    }
+    saved=$(echo "${state_json}" | jq -r '.sync_metadata.mapping_fingerprint // ""' 2>/dev/null) || saved=""
+    if [[ -z "${saved}" || "${saved}" != "${expected}" ]]; then
+        echo "Error: UDA mapping baseline is missing or stale; sync stopped to protect the existing baseline. Review both sides, then run ww issues rebaseline <task-id> --accept-current-state." >&2
+        return 1
+    fi
+}
+
 # Map TaskWarrior status to GitHub state
 # Input: status (pending|started|waiting|completed|deleted|recurring)
 # Output: state (OPEN|CLOSED) to stdout
@@ -142,7 +194,7 @@ filter_system_tags() {
     sys_array=$(printf '"%s"\n' ${SYSTEM_TAGS} | jq -sc '.')
     echo "${tags}" | jq -c \
         --argjson sys "${sys_array}" \
-        '[.[] | select(($sys | index(.)) == null) | select(test("^sync:") | not)]'
+        '[.[] | . as $tag | select(($sys | index($tag)) == null) | select($tag | test("^sync:") | not)]'
     return 0
 }
 
@@ -190,6 +242,8 @@ map_tags_to_labels() {
         if [[ -n "${tag}" ]]; then
             local sanitized
             sanitized=$(sanitize_label_name "${tag}")
+            # Reverse the TaskWarrior-safe hyphen encoding on push.
+            sanitized="${sanitized//_/-}"
             if [[ -n "${labels}" ]]; then
                 labels="${labels},${sanitized}"
             else
@@ -208,13 +262,35 @@ map_tags_to_labels() {
 # Returns: 0 on success
 map_labels_to_tags() {
     local labels="$1"
-    
-    # Filter out priority:* labels and sync:* labels
-    local filtered_labels
-    filtered_labels=$(echo "${labels}" | jq -c '[.[] | select(test("^priority:"; "i") | not) | select(test("^sync:") | not)]')
-    
-    # Convert to lowercase for consistency
-    echo "${filtered_labels}" | jq -c '[.[] | ascii_downcase]'
+
+    local mapped_prefixes=()
+    if [[ -f "${LABEL_UDA_MAP}" ]]; then
+        while IFS= read -r line; do
+            [[ "${line}" =~ ^[[:space:]]*# || -z "${line// }" ]] && continue
+            local prefix="${line#*:}"
+            prefix="${prefix# }"
+            [[ -n "${prefix}" ]] && mapped_prefixes+=("${prefix,,}:")
+        done < "${LABEL_UDA_MAP}"
+    fi
+
+    local output=() label lower skip prefix
+    while IFS= read -r label; do
+        [[ -z "${label}" ]] && continue
+        lower="${label,,}"
+        case "${lower}" in
+            priority:*|sync:*) continue ;;
+        esac
+        skip=false
+        for prefix in "${mapped_prefixes[@]}"; do
+            [[ "${lower}" == "${prefix}"* ]] && { skip=true; break; }
+        done
+        # TaskWarrior parses hyphens in tag expressions as subtraction.
+        # Store GitHub hyphens as underscores in local tags.
+        [[ "${skip}" == true ]] || output+=("${lower//-/_}")
+    done < <(echo "${labels}" | jq -r '.[]')
+
+    [[ ${#output[@]} -eq 0 ]] && { echo '[]'; return 0; }
+    printf '%s\n' "${output[@]}" | jq -Rsc 'split("\n")[:-1]'
     return 0
 }
 
@@ -344,13 +420,15 @@ map_uda_to_labels() {
 # Multi-value UDAs (multiple labels with same prefix) are joined with commas.
 # Unknown prefixes are silently ignored.
 # Input: labels (JSON array of label name strings)
-# Output: "uda_name value" per line (empty output if no matches)
+# Output: JSON object of mapped UDA names to values; absent labels map to empty values
 # Returns: 0 on success
 map_labels_to_udas() {
     local labels="$1"
     local map_file="${LABEL_UDA_MAP}"
 
-    [[ ! -f "${map_file}" ]] && return 0
+    [[ ! -f "${map_file}" ]] && { echo '{}'; return 0; }
+
+    local result='{}'
 
     while IFS= read -r line; do
         [[ "${line}" =~ ^[[:space:]]*# ]] && continue
@@ -365,15 +443,56 @@ map_labels_to_udas() {
         local matches
         matches=$(echo "${labels}" | jq -r \
             --arg pfx "${prefix}:" \
-            '.[] | select(startswith($pfx)) | ltrimstr($pfx)')
-        [[ -z "${matches}" ]] && continue
-
-        local value
-        value=$(echo "${matches}" | tr '\n' ',' | sed 's/,$//')
-        echo "${uda} ${value}"
+            '.[] | select((ascii_downcase | startswith($pfx | ascii_downcase))) | .[($pfx | length):]')
+        local value=""
+        if [[ -n "${matches}" ]]; then
+            value=$(echo "${matches}" | tr '\n' ',' | sed 's/,$//')
+        fi
+        result=$(echo "${result}" | jq -c --arg key "${uda}" --arg value "${value}" '. + {($key): $value}')
     done < "${map_file}"
 
+    echo "${result}"
     return 0
+}
+
+# Return the configured body/label UDA values from a Taskwarrior export. This
+# normalized projection is also stored in the sync baseline so UDA-only edits
+# participate in change detection.
+mapped_uda_projection_from_task() {
+    local task_data="$1" result='{}'
+    [[ -n "${task_data}" ]] || return 1
+    echo "${task_data}" | jq empty >/dev/null 2>&1 || return 1
+
+    local map_file line uda value
+    for map_file in "${BODY_UDA_MAP}" "${LABEL_UDA_MAP}"; do
+        [[ -f "${map_file}" ]] || continue
+        while IFS= read -r line; do
+            [[ "${line}" =~ ^[[:space:]]*# || -z "${line// }" ]] && continue
+            uda="${line%%:*}"
+            uda="${uda// /}"
+            [[ -n "${uda}" ]] || continue
+            value=$(echo "${task_data}" | jq -r --arg key "${uda}" '.[$key] // "" | tostring') || return 1
+            [[ -n "${value}" ]] || continue
+            result=$(echo "${result}" | jq -cS --arg key "${uda}" --arg value "${value}" '. + {($key): $value}') || return 1
+        done < "${map_file}"
+    done
+
+    echo "${result}" | jq -cS .
+}
+
+# Return the mapped UDA values represented by a GitHub issue's labels and
+# marked body metadata block. Ordinary issue prose is intentionally ignored.
+mapped_uda_projection_from_github() {
+    local github_data="$1" body labels body_udas label_udas
+    [[ -n "${github_data}" ]] || return 1
+    echo "${github_data}" | jq empty >/dev/null 2>&1 || return 1
+
+    body=$(echo "${github_data}" | jq -r '.body // ""') || return 1
+    labels=$(echo "${github_data}" | jq -c '[.labels[]?.name]') || return 1
+    body_udas=$(parse_body_block_to_udas "${body}") || return 1
+    label_udas=$(map_labels_to_udas "${labels}") || return 1
+    jq -cnS --argjson body "${body_udas}" --argjson labels "${label_udas}" \
+        '($body + $labels) | with_entries(select((.value | tostring) != "")) | with_entries(.value |= tostring)'
 }
 
 # Serialize participating UDAs to a fenced YAML block for the GitHub issue body (SYNC-007)
@@ -388,7 +507,7 @@ serialize_udas_to_body_block() {
 
     [[ ! -f "${map_file}" ]] && return 0
 
-    local yaml_lines=()
+    local values='{}'
     while IFS= read -r line; do
         [[ "${line}" =~ ^[[:space:]]*# ]] && continue
         [[ -z "${line// }" ]] && continue
@@ -399,17 +518,15 @@ serialize_udas_to_body_block() {
 
         local value
         value=$(echo "${task_data}" | jq -r --arg u "${uda}" '.[$u] // ""')
-        [[ -z "${value}" ]] && continue
-
-        # Escape double-quotes inside the value
-        local quoted="${value//\"/\\\"}"
-        yaml_lines+=("${uda}: \"${quoted}\"")
+        values=$(echo "${values}" | jq --arg key "${uda}" --arg value "${value}" '. + {($key): $value}')
     done < "${map_file}"
 
-    [[ ${#yaml_lines[@]} -eq 0 ]] && return 0
+    if ! echo "${values}" | jq -e 'any(.[]; length > 0)' >/dev/null; then
+        return 0
+    fi
 
     printf '<!-- ww-metadata -->\n```yaml\n'
-    printf '%s\n' "${yaml_lines[@]}"
+    echo "${values}" | jq -cS .
     printf '```\n<!-- /ww-metadata -->'
     return 0
 }
@@ -419,13 +536,13 @@ serialize_udas_to_body_block() {
 # Non-participating body content is ignored entirely.
 # If the block is absent, returns empty output — not an error.
 # Input: body (string — full GitHub issue body)
-# Output: "uda_name value" per line (may be empty)
+# Output: JSON object containing only mapped UDA keys present in the block
 # Returns: 0 on success
 parse_body_block_to_udas() {
     local body="$1"
 
     # Check for block markers before doing heavier sed work
-    echo "${body}" | grep -q '<!-- ww-metadata -->' || return 0
+    echo "${body}" | grep -q '<!-- ww-metadata -->' || { echo '{}'; return 0; }
 
     # Extract content between markers, strip marker lines and backtick fences
     local block
@@ -434,8 +551,32 @@ parse_body_block_to_udas() {
         sed '1d;$d' | \
         sed '/^```/d')
 
-    [[ -z "${block}" ]] && return 0
+    [[ -z "${block}" ]] && { echo '{}'; return 0; }
 
+    # New blocks contain a compact JSON object, which is also valid YAML 1.2.
+    # JSON keeps multiline values, quotes, and backslashes lossless without a
+    # runtime YAML dependency.
+    if echo "${block}" | jq -e 'type == "object"' >/dev/null 2>&1; then
+        local parsed="$(echo "${block}" | jq -c .)"
+        local filtered='{}'
+        if [[ -f "${BODY_UDA_MAP}" ]]; then
+            while IFS= read -r line; do
+                [[ "${line}" =~ ^[[:space:]]*# || -z "${line// }" ]] && continue
+                local uda="${line%%:*}"
+                uda="${uda// /}"
+                [[ -z "${uda}" ]] && continue
+                if echo "${parsed}" | jq -e --arg key "${uda}" 'has($key)' >/dev/null; then
+                    local value="$(echo "${parsed}" | jq -r --arg key "${uda}" '.[$key]')"
+                    filtered=$(echo "${filtered}" | jq -c --arg key "${uda}" --arg value "${value}" '. + {($key): $value}')
+                fi
+            done < "${BODY_UDA_MAP}"
+        fi
+        echo "${filtered}"
+        return 0
+    fi
+
+    # Read the simple scalar format emitted by earlier Workwarrior versions.
+    local result='{}'
     while IFS= read -r line; do
         [[ -z "${line}" ]] && continue
         local key raw_value value
@@ -446,8 +587,19 @@ parse_body_block_to_udas() {
         value="${value%\"}"
         # Unescape internal quotes
         value="${value//\\\"/\"}"
-        [[ -n "${key}" && -n "${value}" ]] && echo "${key} ${value}"
+        if [[ -n "${key}" && -f "${BODY_UDA_MAP}" ]]; then
+            while IFS= read -r allowed_line; do
+                [[ "${allowed_line}" =~ ^[[:space:]]*# || -z "${allowed_line// }" ]] && continue
+                local allowed="${allowed_line%%:*}"
+                allowed="${allowed// /}"
+                if [[ "${key}" == "${allowed}" ]]; then
+                    result=$(echo "${result}" | jq -c --arg key "${key}" --arg value "${value}" '. + {($key): $value}')
+                    break
+                fi
+            done < "${BODY_UDA_MAP}"
+        fi
     done <<< "${block}"
 
+    echo "${result}"
     return 0
 }

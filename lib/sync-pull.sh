@@ -25,6 +25,16 @@ sync_pull_issue() {
         echo "Error: task_uuid, issue_number, and repo required" >&2
         return 1
     fi
+
+    uda_map_fingerprint >/dev/null || return 1
+
+    # Initial enable has no baseline yet; every later pull must honor its map
+    # fingerprint before it can mutate Taskwarrior.
+    local last_state
+    last_state=$(get_sync_state "${task_uuid}" 2>/dev/null) || last_state=""
+    if [[ -n "${last_state}" ]]; then
+        assert_uda_map_baseline_matches "${last_state}" || return 1
+    fi
     
     # Fetch current issue from GitHub
     local github_data
@@ -50,16 +60,12 @@ sync_pull_issue() {
     fi
     
     # Get last known state
-    local last_state
-    last_state=$(get_sync_state "${task_uuid}" 2>/dev/null)
-    
     # Detect changes (if we have last state)
     if [[ -n "${last_state}" ]]; then
         local last_github_state
         last_github_state=$(echo "${last_state}" | jq -c '.last_github_state')
         
-        local changes
-        if ! changes=$(detect_github_changes "${issue_number}" "${github_data}" "${last_github_state}"); then
+        if ! detect_github_changes "${issue_number}" "${github_data}" "${last_github_state}" >/dev/null; then
             echo "No changes detected for issue #${issue_number}" >&2
             return 0
         fi
@@ -89,21 +95,79 @@ sync_pull_issue() {
     # Update description
     if ! tw_update_task "${task_uuid}" "description" "${title}"; then
         echo "Warning: Failed to update description" >&2
+        uda_failures=$((uda_failures + 1))
     fi
 
     # Update status
     if ! tw_update_task "${task_uuid}" "status" "${tw_status}"; then
         echo "Warning: Failed to update status" >&2
+        uda_failures=$((uda_failures + 1))
     fi
 
     # Update priority
     if ! tw_update_task "${task_uuid}" "priority" "${priority}"; then
         echo "Warning: Failed to update priority" >&2
+        uda_failures=$((uda_failures + 1))
     fi
 
-    # Tag sync: explicitly deferred (TASK-SYNC-005).
-    # GitHub labels → TaskWarrior tags requires careful non-system tag management.
-    # Tracked for future implementation; skipped here intentionally.
+    # Replace only non-system tags. Keep Taskwarrior's status/internal tags as
+    # locally owned state and let the GitHub label set own the remaining tags.
+    local current_tags current_user_tags
+    current_tags=$(echo "${task_data}" | jq -c '.tags // []')
+    current_user_tags=$(filter_system_tags "${current_tags}")
+    local tag_args=() existing_tag target_tag
+    while IFS= read -r existing_tag; do
+        [[ -z "${existing_tag}" ]] && continue
+        if ! echo "${tags}" | jq -e --arg tag "${existing_tag}" 'index($tag) != null' >/dev/null; then
+            tag_args+=("-${existing_tag}")
+        fi
+    done < <(echo "${current_user_tags}" | jq -r '.[]')
+    while IFS= read -r target_tag; do
+        [[ -z "${target_tag}" ]] && continue
+        if ! echo "${current_tags}" | jq -e --arg tag "${target_tag}" 'index($tag) != null' >/dev/null; then
+            tag_args+=("+${target_tag}")
+        fi
+    done < <(echo "${tags}" | jq -r '.[]')
+    if [[ ${#tag_args[@]} -gt 0 ]] && ! tw_update_task_fields "${task_uuid}" "${tag_args[@]}"; then
+        echo "Warning: Failed to update tags from GitHub labels" >&2
+        uda_failures=$((uda_failures + 1))
+    fi
+
+    # Apply only configured categorical UDA mappings. Missing mapped labels
+    # clear the corresponding value because GitHub owns these mapped fields.
+    local mapped_label_udas mapped_body_udas uda uda_value
+    mapped_label_udas=$(map_labels_to_udas "${labels}") || mapped_label_udas='{}'
+    while IFS= read -r uda; do
+        [[ -z "${uda}" ]] && continue
+        if ! tw_has_uda "${uda}"; then
+            log_warning "Skipping label-mapped UDA ${uda}: it is not configured in TaskWarrior"
+            continue
+        fi
+        uda_value=$(echo "${mapped_label_udas}" | jq -r --arg key "${uda}" '.[$key] // ""')
+        if ! tw_update_task "${task_uuid}" "${uda}" "${uda_value}"; then
+            log_warning "Failed to update mapped UDA ${uda}"
+            uda_failures=$((uda_failures + 1))
+        fi
+    done < <(echo "${mapped_label_udas}" | jq -r 'keys[]')
+
+    # The marker is the ownership boundary: leave ordinary issue prose alone.
+    local issue_body
+    issue_body=$(echo "${github_data}" | jq -r '.body // ""')
+    if echo "${issue_body}" | grep -q '<!-- ww-metadata -->'; then
+        mapped_body_udas=$(parse_body_block_to_udas "${issue_body}") || mapped_body_udas='{}'
+        while IFS= read -r uda; do
+            [[ -z "${uda}" ]] && continue
+            if ! tw_has_uda "${uda}"; then
+                log_warning "Skipping body-mapped UDA ${uda}: it is not configured in TaskWarrior"
+                continue
+            fi
+            uda_value=$(echo "${mapped_body_udas}" | jq -r --arg key "${uda}" '.[$key] // ""')
+            if ! tw_update_task "${task_uuid}" "${uda}" "${uda_value}"; then
+                log_warning "Failed to update body-mapped UDA ${uda}"
+                uda_failures=$((uda_failures + 1))
+            fi
+        done < <(echo "${mapped_body_udas}" | jq -r 'keys[]')
+    fi
 
     # Populate metadata UDAs
     local issue_num url author created_at closed_at
@@ -124,27 +188,36 @@ sync_pull_issue() {
     if [[ -z "${current_entry}" && -n "${created_at}" ]]; then
         local tw_entry
         tw_entry=$(echo "${created_at}" | sed 's/[-:]//g' | sed 's/\.[0-9]*Z/Z/')
-        tw_update_task "${task_uuid}" "entry" "${tw_entry}" || log_warning "Failed to update UDA entry for ${task_uuid:0:8}"
+        tw_update_task "${task_uuid}" "entry" "${tw_entry}" || { log_warning "Failed to update UDA entry for ${task_uuid:0:8}"; uda_failures=$((uda_failures + 1)); }
     fi
 
     # Set end date if issue is closed
     if [[ "${tw_status}" == "completed" && -n "${closed_at}" ]]; then
         local tw_end
         tw_end=$(echo "${closed_at}" | sed 's/[-:]//g' | sed 's/\.[0-9]*Z/Z/')
-        tw_update_task "${task_uuid}" "end" "${tw_end}" || log_warning "Failed to update UDA end for ${task_uuid:0:8}"
+        tw_update_task "${task_uuid}" "end" "${tw_end}" || { log_warning "Failed to update UDA end for ${task_uuid:0:8}"; uda_failures=$((uda_failures + 1)); }
     fi
 
     # Sync comments to annotations
-    sync_comments_to_annotations "${task_uuid}" "${issue_number}" "${repo}"
-
-    # Update sync state
-    task_data=$(tw_get_task "${task_uuid}")
-    save_sync_state "${task_uuid}" "${task_data}" "${github_data}"
+    if ! sync_comments_to_annotations "${task_uuid}" "${issue_number}" "${repo}"; then
+        echo "Warning: Failed to sync comments to annotations" >&2
+        uda_failures=$((uda_failures + 1))
+    fi
 
     if [[ ${uda_failures} -gt 0 ]]; then
-        echo "⚠ Pulled issue #${issue_number} with ${uda_failures} UDA warning(s)" >&2
+        echo "⚠ Pull incomplete for issue #${issue_number} (${uda_failures} update failure(s)); sync state was not advanced" >&2
         return 1
     fi
+
+    # Advance the baseline only after all local updates succeeded.
+    task_data=$(tw_get_task "${task_uuid}") || {
+        echo "Error: Failed to re-read task ${task_uuid:0:8}; sync state was not advanced" >&2
+        return 1
+    }
+    save_sync_state "${task_uuid}" "${task_data}" "${github_data}" "${repo}" || {
+        echo "Error: Failed to save sync state for ${task_uuid:0:8}" >&2
+        return 1
+    }
 
     echo "✓ Pulled issue #${issue_number}" >&2
     return 0
@@ -182,7 +255,7 @@ sync_pull_all() {
         
         # Get sync state to find issue number and repo
         local state
-        state=$(get_sync_state "${task_uuid}")
+        state=$(get_sync_state "${task_uuid}") || state=""
         
         if [[ -z "${state}" ]]; then
             echo "⊘ Skipping ${task_uuid:0:8}: No sync state" >&2
@@ -217,6 +290,6 @@ sync_pull_all() {
     echo "Success: ${success}" >&2
     echo "Failed: ${failed}" >&2
     echo "" >&2
-    
-    return 0
+
+    [[ ${failed} -eq 0 ]]
 }

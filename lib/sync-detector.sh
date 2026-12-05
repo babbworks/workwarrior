@@ -48,6 +48,10 @@ detect_task_changes() {
     last_priority=$(echo "${last_state}" | jq -r '.priority // ""')
     last_tags=$(echo "${last_state}" | jq -c '.tags // []')
     last_ann_count=$(echo "${last_state}" | jq -r '.annotation_count // 0')
+
+    local curr_mapped_udas last_mapped_udas
+    curr_mapped_udas=$(mapped_uda_projection_from_task "${current_state}") || return 2
+    last_mapped_udas=$(echo "${last_state}" | jq -cS '.mapped_udas // {}') || return 2
     
     # Compare description
     if [[ "${curr_desc}" != "${last_desc}" ]]; then
@@ -85,6 +89,12 @@ detect_task_changes() {
     if [[ "${curr_ann_count}" != "${last_ann_count}" ]]; then
         changes=$(echo "${changes}" | jq --arg field "annotation_count" --argjson old "${last_ann_count}" --argjson new "${curr_ann_count}" \
             '. + {($field): {old: $old, new: $new}}')
+        has_changes=true
+    fi
+
+    if [[ "${curr_mapped_udas}" != "${last_mapped_udas}" ]]; then
+        changes=$(echo "${changes}" | jq --argjson old "${last_mapped_udas}" --argjson new "${curr_mapped_udas}" \
+            '. + {mapped_udas: {old: $old, new: $new}}') || return 2
         has_changes=true
     fi
     
@@ -125,18 +135,24 @@ detect_github_changes() {
     local has_changes=false
 
     # Extract current values
-    local curr_title curr_state curr_labels curr_comment_count
+    local curr_title curr_state curr_state_reason curr_labels curr_comment_count
     curr_title=$(echo "${current_state}" | jq -r '.title // ""')
     curr_state=$(echo "${current_state}" | jq -r '.state // ""')
+    curr_state_reason=$(echo "${current_state}" | jq -r '.stateReason // ""')
     curr_labels=$(echo "${current_state}" | jq -c '[.labels[]?.name] // []')
     curr_comment_count=$(echo "${current_state}" | jq '.comments | length // 0')
     
     # Extract last known values
-    local last_title last_state_val last_labels last_comment_count
+    local last_title last_state_val last_state_reason last_labels last_comment_count
     last_title=$(echo "${last_state}" | jq -r '.title // ""')
     last_state_val=$(echo "${last_state}" | jq -r '.state // ""')
+    last_state_reason=$(echo "${last_state}" | jq -r '.state_reason // .stateReason // ""')
     last_labels=$(echo "${last_state}" | jq -c '.labels // []')
     last_comment_count=$(echo "${last_state}" | jq -r '.comment_count // 0')
+
+    local curr_mapped_udas last_mapped_udas
+    curr_mapped_udas=$(mapped_uda_projection_from_github "${current_state}") || return 2
+    last_mapped_udas=$(echo "${last_state}" | jq -cS '.mapped_udas // {}') || return 2
     
     # Compare title
     if [[ "${curr_title}" != "${last_title}" ]]; then
@@ -149,6 +165,12 @@ detect_github_changes() {
     if [[ "${curr_state}" != "${last_state_val}" ]]; then
         changes=$(echo "${changes}" | jq --arg field "state" --arg old "${last_state_val}" --arg new "${curr_state}" \
             '. + {($field): {old: $old, new: $new}}')
+        has_changes=true
+    fi
+
+    if [[ "${curr_state_reason}" != "${last_state_reason}" ]]; then
+        changes=$(echo "${changes}" | jq --arg old "${last_state_reason}" --arg new "${curr_state_reason}" \
+            '. + {state_reason: {old: $old, new: $new}}') || return 2
         has_changes=true
     fi
     
@@ -167,6 +189,12 @@ detect_github_changes() {
     if [[ "${curr_comment_count}" != "${last_comment_count}" ]]; then
         changes=$(echo "${changes}" | jq --arg field "comment_count" --argjson old "${last_comment_count}" --argjson new "${curr_comment_count}" \
             '. + {($field): {old: $old, new: $new}}')
+        has_changes=true
+    fi
+
+    if [[ "${curr_mapped_udas}" != "${last_mapped_udas}" ]]; then
+        changes=$(echo "${changes}" | jq --argjson old "${last_mapped_udas}" --argjson new "${curr_mapped_udas}" \
+            '. + {mapped_udas: {old: $old, new: $new}}') || return 2
         has_changes=true
     fi
     
@@ -219,7 +247,15 @@ detect_new_annotations() {
     
     # Get current task
     local task_data
-    task_data=$(task "${task_uuid}" export 2>/dev/null | jq '.[0]')
+    local task_export
+    task_export=$(task "${task_uuid}" export 2>/dev/null) || {
+        echo "Error: Failed to read annotations for task ${task_uuid:0:8}" >&2
+        return 1
+    }
+    task_data=$(echo "${task_export}" | jq '.[0]' 2>/dev/null) || {
+        echo "Error: Invalid Taskwarrior export for ${task_uuid:0:8}" >&2
+        return 1
+    }
     
     if [[ -z "${task_data}" || "${task_data}" == "null" ]]; then
         echo "[]"
@@ -248,13 +284,13 @@ detect_new_annotations() {
 }
 
 # Detect new comments
-# Input: repo, issue_number, last_comment_count (integer)
+# Input: repo, issue_number, synced_comment_ids (JSON array)
 # Output: JSON array of new comment objects to stdout
 # Returns: 0 on success
 detect_new_comments() {
     local repo="$1"
     local issue_number="$2"
-    local last_comment_count="$3"
+    local synced_comment_ids="${3:-[]}"
     
     if [[ -z "${repo}" || -z "${issue_number}" ]]; then
         echo "Error: repo and issue_number required" >&2
@@ -262,37 +298,23 @@ detect_new_comments() {
     fi
     
     # Source GitHub API if not already loaded
-    if ! declare -f github_get_issue >/dev/null 2>&1; then
+    if ! declare -f github_list_issue_comments >/dev/null 2>&1; then
         source "${SCRIPT_DIR}/github-api.sh"
     fi
     
-    # Get current issue
-    local issue_data
-    issue_data=$(github_get_issue "${repo}" "${issue_number}" 2>/dev/null)
-    
-    if [[ -z "${issue_data}" || "${issue_data}" == "null" ]]; then
-        echo "[]"
-        return 0
+    if ! echo "${synced_comment_ids}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        echo "Error: synced_comment_ids must be a JSON array" >&2
+        return 1
     fi
-    
-    # Get all comments
+
     local comments
-    comments=$(echo "${issue_data}" | jq -c '.comments // []')
-    
-    local current_count
-    current_count=$(echo "${comments}" | jq 'length')
-    
-    # If no new comments, return empty array
-    if [[ ${current_count} -le ${last_comment_count} ]]; then
-        echo "[]"
-        return 0
-    fi
-    
-    # Get new comments (skip first last_comment_count)
-    local new_comments
-    new_comments=$(echo "${comments}" | jq -c ".[${last_comment_count}:]")
-    
-    echo "${new_comments}"
+    comments=$(github_list_issue_comments "${repo}" "${issue_number}") || {
+        echo "Error: Failed to read comments for issue #${issue_number}" >&2
+        return 1
+    }
+
+    echo "${comments}" | jq -c --argjson synced "${synced_comment_ids}" \
+        '[.[] | select((.databaseId // .id // "" | tostring) as $id | ($id == "" or ($synced | index($id) == null)))]'
     return 0
 }
 
