@@ -13,6 +13,7 @@ source "${LIB_DIR}/logging.sh"
 source "${LIB_DIR}/github-api.sh"
 source "${LIB_DIR}/taskwarrior-api.sh"
 source "${LIB_DIR}/github-sync-state.sh"
+source "${LIB_DIR}/bugwarrior-integration.sh"
 source "${LIB_DIR}/sync-pull.sh"
 source "${LIB_DIR}/sync-push.sh"
 source "${LIB_DIR}/sync-bidirectional.sh"
@@ -152,6 +153,15 @@ This will:
   - Push or pull as needed
 EOF
                 ;;
+            rebaseline)
+                cat << 'EOF'
+Usage: github-sync rebaseline <task-id> --accept-current-state
+
+Refresh the comparison snapshot from the current Taskwarrior task and GitHub
+issue without writing either side. Review both values first: later syncs will
+compare from this new baseline and may no longer surface earlier differences.
+EOF
+                ;;
             status)
                 cat << 'EOF'
 Usage: github-sync status
@@ -189,6 +199,7 @@ Commands:
   push [task-id] [--dry-run]        Push changes to GitHub
   pull [task-id] [--dry-run]        Pull changes from GitHub
   sync [task-id] [--dry-run]        Bidirectional sync
+  rebaseline <task-id> --accept-current-state  Refresh comparison snapshot only
   status                            Show sync status
   help [command]                    Show help for a command
 
@@ -237,6 +248,10 @@ cmd_enable() {
         echo "Error: Task '${task_id}' not found" >&2
         return 1
     fi
+
+    if is_bugwarrior_task "${task_uuid}"; then
+        echo "Note: This task has Bugwarrior GitHub fields. Enabling Workwarrior two-way sync is explicit; review shared githubrepo/githuburl field ownership and Bugwarrior static_fields before running both syncs." >&2
+    fi
     
     echo "Enabling sync for task ${task_uuid:0:8}..." >&2
     
@@ -254,6 +269,41 @@ cmd_enable() {
         echo "✗ Failed to perform initial pull" >&2
         return 1
     fi
+}
+
+# Refresh the stored comparison baseline without writing either system. This is
+# deliberately explicit because accepting the current values can discard
+# unresolved differences from subsequent conflict detection.
+cmd_rebaseline() {
+    local task_id="" accepted=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --accept-current-state) accepted=true; shift ;;
+            *) [[ -z "${task_id}" ]] || { echo "Error: unexpected argument '$1'" >&2; return 1; }; task_id="$1"; shift ;;
+        esac
+    done
+    [[ -n "${task_id}" ]] || { echo "Usage: ww issues rebaseline <task-id> --accept-current-state" >&2; return 1; }
+    [[ "${accepted}" == true ]] || {
+        echo "Error: This replaces the comparison baseline. Review both sides and pass --accept-current-state to confirm." >&2
+        return 1
+    }
+
+    local task_uuid state issue_number repo task_data github_data
+    task_uuid=$(task _get "${task_id}.uuid" 2>/dev/null)
+    [[ -n "${task_uuid}" ]] || { echo "Error: Task '${task_id}' not found" >&2; return 1; }
+    state=$(get_sync_state "${task_uuid}") || state=""
+    [[ -n "${state}" ]] || { echo "Error: Task ${task_uuid:0:8} has no linked GitHub relation to rebaseline" >&2; return 1; }
+    issue_number=$(echo "${state}" | jq -r '.github_issue // ""')
+    repo=$(echo "${state}" | jq -r '.github_repo // ""')
+    [[ -n "${issue_number}" && -n "${repo}" ]] || { echo "Error: Linked issue metadata is incomplete" >&2; return 1; }
+
+    task_data=$(tw_get_task "${task_uuid}") || { echo "Error: Could not read Taskwarrior task" >&2; return 1; }
+    github_data=$(github_get_issue "${repo}" "${issue_number}") || { echo "Error: Could not read ${repo}#${issue_number}" >&2; return 1; }
+    save_sync_state "${task_uuid}" "${task_data}" "${github_data}" "${repo}" || {
+        echo "Error: Could not save the new sync baseline" >&2
+        return 1
+    }
+    echo "✓ Baseline refreshed for task ${task_uuid:0:8} ↔ ${repo}#${issue_number}; neither side was changed" >&2
 }
 
 # Disable sync for a task
@@ -315,7 +365,7 @@ cmd_push() {
             local task_uuid state issue_number repo
             task_uuid=$(task _get "${task_id}.uuid" 2>/dev/null)
             [[ -z "${task_uuid}" ]] && { echo "Error: Task '${task_id}' not found" >&2; return 1; }
-            state=$(get_sync_state "${task_uuid}")
+            state=$(get_sync_state "${task_uuid}") || state=""
             [[ -z "${state}" ]] && { echo "Error: Task ${task_uuid:0:8} is not synced" >&2; return 1; }
             issue_number=$(echo "${state}" | jq -r '.github_issue // ""')
             repo=$(echo "${state}" | jq -r '.github_repo // ""')
@@ -340,7 +390,7 @@ cmd_push() {
         
         # Get sync state
         local state
-        state=$(get_sync_state "${task_uuid}")
+        state=$(get_sync_state "${task_uuid}") || state=""
         
         if [[ -z "${state}" ]]; then
             echo "Error: Task ${task_uuid:0:8} is not synced" >&2
@@ -386,7 +436,7 @@ cmd_pull() {
             local task_uuid state issue_number repo
             task_uuid=$(task _get "${task_id}.uuid" 2>/dev/null)
             [[ -z "${task_uuid}" ]] && { echo "Error: Task '${task_id}' not found" >&2; return 1; }
-            state=$(get_sync_state "${task_uuid}")
+            state=$(get_sync_state "${task_uuid}") || state=""
             [[ -z "${state}" ]] && { echo "Error: Task ${task_uuid:0:8} is not synced" >&2; return 1; }
             issue_number=$(echo "${state}" | jq -r '.github_issue // ""')
             repo=$(echo "${state}" | jq -r '.github_repo // ""')
@@ -411,7 +461,7 @@ cmd_pull() {
         
         # Get sync state
         local state
-        state=$(get_sync_state "${task_uuid}")
+        state=$(get_sync_state "${task_uuid}") || state=""
         
         if [[ -z "${state}" ]]; then
             echo "Error: Task ${task_uuid:0:8} is not synced" >&2
@@ -518,7 +568,7 @@ cmd_status() {
         
         # Get sync state
         local state
-        state=$(get_sync_state "${task_uuid}")
+        state=$(get_sync_state "${task_uuid}") || state=""
         
         local description issue_number repo last_sync
         description=$(echo "${task_data}" | jq -r '.description // ""')
@@ -570,6 +620,9 @@ main() {
                 return 1
             fi
             cmd_enable "$@"
+            ;;
+        rebaseline)
+            cmd_rebaseline "$@"
             ;;
         disable|disable-sync)
             cmd_disable "$@"

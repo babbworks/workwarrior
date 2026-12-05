@@ -92,10 +92,48 @@ _valid_github_data() {
     assert_success
 }
 
+@test "save_sync_state records the active UDA map fingerprint" {
+    save_sync_state "uuid-abc" "$(_valid_task_data)" "$(_valid_github_data)"
+    local expected actual
+    expected=$(uda_map_fingerprint)
+    actual=$(jq -r '.["uuid-abc"].sync_metadata.mapping_fingerprint' "$(_state_file)")
+    assert_equal "${expected}" "${actual}"
+}
+
+@test "record_synced_comment_id: survives successful baseline refreshes" {
+    save_sync_state "uuid-abc" "$(_valid_task_data)" "$(_valid_github_data)"
+    record_synced_comment_id "uuid-abc" "comment-101"
+    record_synced_comment_id "uuid-abc" "comment-101"
+    run jq -c '.["uuid-abc"].sync_metadata.synced_comments' "$(_state_file)"
+    assert_success
+    assert_output '["comment-101"]'
+
+    # A refreshed count baseline must not discard stable IDs used to prevent
+    # comment replay when GitHub's comment list changes shape.
+    save_sync_state "uuid-abc" "$(_valid_task_data)" "$(_valid_github_data)"
+    run jq -c '.["uuid-abc"].sync_metadata.synced_comments' "$(_state_file)"
+    assert_success
+    assert_output '["comment-101"]'
+}
+
+@test "record_synced_comment_id: refuses unknown task state" {
+    init_state_database
+    run record_synced_comment_id "unknown-uuid" "comment-101"
+    assert_failure
+}
+
 @test "save_sync_state: saved state contains github_issue field" {
     save_sync_state "uuid-abc" "$(_valid_task_data)" "$(_valid_github_data)"
     run jq -r '."uuid-abc".github_issue' "$(_state_file)"
     assert_output "42"
+}
+
+@test "save_sync_state: uses explicit repository when GitHub CLI payload omits it" {
+    local issue_data
+    issue_data='{"title":"Test Issue","state":"OPEN","number":42,"url":"https://github.com/owner/repo/issues/42","labels":[],"comments":[],"updatedAt":"2024-12-01T12:00:00Z"}'
+    save_sync_state "uuid-repo" "$(_valid_task_data)" "${issue_data}" "owner/repo"
+    run jq -r '."uuid-repo".github_repo' "$(_state_file)"
+    assert_output "owner/repo"
 }
 
 @test "save_sync_state: saved state contains last_task_state.description" {
@@ -135,13 +173,17 @@ _valid_github_data() {
     local original_content
     original_content=$(cat "$(_state_file)")
 
-    # Make the state directory read-only so mv of .tmp → state.json fails
-    chmod 555 "$(dirname "$(_state_file)")"
+    # Make mv fail after the temporary state has been written.
+    local mock_bin="${BATS_TEST_TMPDIR}/mv-failure"
+    mkdir -p "${mock_bin}"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "${mock_bin}/mv"
+    chmod +x "${mock_bin}/mv"
+    local original_path="${PATH}"
+    export PATH="${mock_bin}:${PATH}"
 
     run save_sync_state "new-uuid" "$(_valid_task_data)" "$(_valid_github_data)"
 
-    # Restore permissions before assertions (needed for teardown)
-    chmod 755 "$(dirname "$(_state_file)")"
+    export PATH="${original_path}"
 
     # The operation must have failed
     assert_failure
@@ -150,6 +192,49 @@ _valid_github_data() {
     local current_content
     current_content=$(cat "$(_state_file)")
     assert_equal "${original_content}" "${current_content}"
+}
+
+@test "save_sync_state: concurrent writers preserve both task records" {
+    local state_lib="${BATS_TEST_DIRNAME}/../../lib/github-sync-state.sh"
+    local task_data="$(_valid_task_data)"
+    local github_data="$(_valid_github_data)"
+
+    bash -c 'source "$1"; save_sync_state uuid-a "$2" "$3"' _ \
+        "${state_lib}" "${task_data}" "${github_data}" &
+    local first=$!
+    bash -c 'source "$1"; save_sync_state uuid-b "$2" "$3"' _ \
+        "${state_lib}" "${task_data}" "${github_data}" &
+    local second=$!
+    wait "${first}"
+    wait "${second}"
+
+    run jq -e 'has("uuid-a") and has("uuid-b")' "$(_state_file)"
+    assert_success
+}
+
+@test "state lock: times out for an active owner" {
+    local state_file="$(_state_file)"
+    mkdir -p "${state_file}.lock"
+    printf '%s\n' "$$" > "${state_file}.lock/owner"
+
+    run env GITHUB_SYNC_LOCK_WAIT_SECONDS=0 bash -c \
+        'source "$1"; _github_sync_lock_acquire "$2"' _ \
+        "${BATS_TEST_DIRNAME}/../../lib/github-sync-state.sh" "${state_file}"
+    assert_failure
+    assert_output --partial "Timed out waiting for sync-state lock"
+}
+
+@test "state lock: reclaims a lock owned by a dead process" {
+    local state_file="$(_state_file)"
+    sleep 0.05 &
+    local dead_owner=$!
+    wait "${dead_owner}"
+    mkdir -p "${state_file}.lock"
+    printf '%s\n' "${dead_owner}" > "${state_file}.lock/owner"
+
+    run save_sync_state stale-lock-task "$(_valid_task_data)" "$(_valid_github_data)"
+    assert_success
+    assert [ ! -d "${state_file}.lock" ]
 }
 
 # ============================================================================

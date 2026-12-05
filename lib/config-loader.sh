@@ -22,7 +22,7 @@ load_github_sync_config() {
 
   # Set defaults first
   GITHUB_DEFAULT_REPO="${GITHUB_DEFAULT_REPO:-}"
-  GITHUB_SYNC_STRATEGY="${GITHUB_SYNC_STRATEGY:-last_write_wins}"
+  GITHUB_SYNC_STRATEGY="${GITHUB_SYNC_STRATEGY:-${GITHUB_SYNC_CONFLICT_STRATEGY:-last_write_wins}}"
   GITHUB_AUTO_SYNC="${GITHUB_AUTO_SYNC:-false}"
   GITHUB_SYNC_FIELDS="${GITHUB_SYNC_FIELDS:-description,status,priority,tags,annotations}"
   GITHUB_EXCLUDE_TAGS="${GITHUB_EXCLUDE_TAGS:-}"
@@ -55,6 +55,17 @@ load_github_sync_config() {
     fi
   fi
 
+  # Older user-facing guides used GITHUB_SYNC_CONFLICT_STRATEGY, while the
+  # shipped template and engine use GITHUB_SYNC_STRATEGY. Honor the documented
+  # key when present unless the canonical key has a non-default value.
+  if [[ -n "${GITHUB_SYNC_CONFLICT_STRATEGY:-}" && "${GITHUB_SYNC_STRATEGY}" == "last_write_wins" ]]; then
+    GITHUB_SYNC_STRATEGY="${GITHUB_SYNC_CONFLICT_STRATEGY}"
+  fi
+
+  # Conflict policy is safety-critical: never let the broad validation switch
+  # bypass this check and silently run an unsupported policy as last-write-wins.
+  validate_github_sync_strategy || return 1
+
   # Validate configuration
   if [[ "${GITHUB_VALIDATE_ON_LOAD}" == "true" ]]; then
     validate_github_sync_config
@@ -74,17 +85,7 @@ validate_github_sync_config() {
   local errors=0
 
   # Validate sync strategy
-  case "${GITHUB_SYNC_STRATEGY}" in
-    last_write_wins|github_wins|task_wins|manual)
-      # Valid
-      ;;
-    *)
-      echo "Warning: Invalid GITHUB_SYNC_STRATEGY '${GITHUB_SYNC_STRATEGY}'" >&2
-      echo "  Valid values: last_write_wins, github_wins, task_wins, manual" >&2
-      echo "  Using default: last_write_wins" >&2
-      GITHUB_SYNC_STRATEGY="last_write_wins"
-      ;;
-  esac
+  validate_github_sync_strategy || errors=$((errors + 1))
 
   # Validate log level
   case "${GITHUB_LOG_LEVEL}" in
@@ -140,6 +141,15 @@ validate_github_sync_config() {
   fi
 
   return 0
+}
+
+# Safety-critical policy check; called even when broad config validation is disabled.
+validate_github_sync_strategy() {
+  if [[ "${GITHUB_SYNC_STRATEGY:-}" != "last_write_wins" ]]; then
+    echo "Error: Unsupported conflict strategy '${GITHUB_SYNC_STRATEGY:-}'" >&2
+    echo "  Only 'last_write_wins' is implemented; refusing to run with a different policy." >&2
+    return 1
+  fi
 }
 
 # Get configuration value

@@ -25,6 +25,14 @@ sync_push_task() {
         echo "Error: task_uuid, issue_number, and repo required" >&2
         return 1
     fi
+
+    uda_map_fingerprint >/dev/null || return 1
+
+    local last_state
+    last_state=$(get_sync_state "${task_uuid}" 2>/dev/null) || last_state=""
+    if [[ -n "${last_state}" ]]; then
+        assert_uda_map_baseline_matches "${last_state}" || return 1
+    fi
     
     # Get current task state
     local task_data
@@ -45,16 +53,12 @@ sync_push_task() {
     fi
     
     # Get last known state
-    local last_state
-    last_state=$(get_sync_state "${task_uuid}" 2>/dev/null)
-    
     # Detect changes (if we have last state)
     if [[ -n "${last_state}" ]]; then
         local last_task_state
         last_task_state=$(echo "${last_state}" | jq -c '.last_task_state')
         
-        local changes
-        if ! changes=$(detect_task_changes "${task_uuid}" "${task_data}" "${last_task_state}"); then
+        if ! detect_task_changes "${task_uuid}" "${task_data}" "${last_task_state}" >/dev/null; then
             echo "No changes detected for task ${task_uuid:0:8}" >&2
             return 0
         fi
@@ -96,6 +100,7 @@ sync_push_task() {
     
     # Update issue on GitHub
     echo "Pushing task ${task_uuid:0:8} → issue #${issue_number}..." >&2
+    local push_failures=0
     
     # Update title and state
     if ! github_update_issue "${repo}" "${issue_number}" "${gh_title}" "${gh_state}"; then
@@ -120,6 +125,7 @@ sync_push_task() {
         # Ensure priority label exists (failure is a warning, not fatal — label may already exist)
         if ! github_ensure_label "${repo}" "${priority_label}"; then
             echo "Warning: Failed to ensure priority label '${priority_label}' exists in ${repo}" >&2
+            push_failures=$((push_failures + 1))
         fi
 
         if [[ -n "${labels_to_add}" ]]; then
@@ -145,6 +151,7 @@ sync_push_task() {
         for label in "${label_array[@]}"; do
             if ! github_ensure_label "${repo}" "${label}"; then
                 echo "Warning: Failed to ensure label '${label}' exists in ${repo}" >&2
+                push_failures=$((push_failures + 1))
             fi
         done
     fi
@@ -153,11 +160,15 @@ sync_push_task() {
     if [[ -n "${labels_to_add}" || -n "${labels_to_remove}" ]]; then
         if ! github_update_labels "${repo}" "${issue_number}" "${labels_to_add}" "${labels_to_remove}"; then
             echo "Warning: Failed to update labels" >&2
+            push_failures=$((push_failures + 1))
         fi
     fi
     
     # Sync annotations to comments
-    sync_annotations_to_comments "${task_uuid}" "${issue_number}" "${repo}"
+    if ! sync_annotations_to_comments "${task_uuid}" "${issue_number}" "${repo}"; then
+        echo "Warning: Failed to sync annotations to comments" >&2
+        push_failures=$((push_failures + 1))
+    fi
 
     # Serialize UDAs to body block and write to issue body (SYNC-007)
     local body_block current_body
@@ -165,11 +176,24 @@ sync_push_task() {
     current_body=$(echo "${github_data}" | jq -r '.body // ""')
     if ! github_update_issue_body "${repo}" "${issue_number}" "${body_block}" "${current_body}"; then
         echo "Warning: Failed to update issue body metadata block" >&2
+        push_failures=$((push_failures + 1))
     fi
 
-    # Update sync state
-    github_data=$(github_get_issue "${repo}" "${issue_number}")
-    save_sync_state "${task_uuid}" "${task_data}" "${github_data}"
+    # Do not advance the baseline after any partial remote write. The next sync
+    # can retry idempotent fields and report the still-pending operation.
+    if [[ ${push_failures} -gt 0 ]]; then
+        echo "⚠ Push incomplete for issue #${issue_number}; sync state was not advanced" >&2
+        return 1
+    fi
+
+    github_data=$(github_get_issue "${repo}" "${issue_number}") || {
+        echo "Error: Failed to re-read issue #${issue_number}; sync state was not advanced" >&2
+        return 1
+    }
+    save_sync_state "${task_uuid}" "${task_data}" "${github_data}" "${repo}" || {
+        echo "Error: Failed to save sync state for ${task_uuid:0:8}" >&2
+        return 1
+    }
     
     echo "✓ Pushed task ${task_uuid:0:8}" >&2
     return 0
@@ -207,7 +231,7 @@ sync_push_all() {
         
         # Get sync state to find issue number and repo
         local state
-        state=$(get_sync_state "${task_uuid}")
+        state=$(get_sync_state "${task_uuid}") || state=""
         
         if [[ -z "${state}" ]]; then
             echo "⊘ Skipping ${task_uuid:0:8}: No sync state" >&2

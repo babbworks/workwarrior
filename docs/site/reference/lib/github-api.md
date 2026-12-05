@@ -23,7 +23,7 @@ Error messages include the category tag in brackets for programmatic parsing.
 ## Issue Operations
 
 **`github_get_issue(repo, issue_number)`**  
-Fetches full issue JSON: number, title, state, stateReason, labels, comments, createdAt, updatedAt, closedAt, url, author.  
+Fetches issue JSON with number, title, state, labels, comments, createdAt, updatedAt, closedAt, url and author from `gh issue view`. It adds `stateReason` from `gh api repos/{owner}/{repo}/issues/{number}` because older `gh` JSON schemas (including 2.23.0) reject that field. GitHub documents this REST response field as `state_reason` in its [Get an issue endpoint](https://docs.github.com/en/rest/issues/issues?apiVersion=latest#get-an-issue).
 Error categories: `[rate-limited]` (HTTP 429), `[not-found]` (deleted issue), `[permission-denied]`.
 
 **`github_update_issue(repo, issue_number, title, state)`**  

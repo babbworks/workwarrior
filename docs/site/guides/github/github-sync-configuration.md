@@ -258,7 +258,9 @@ vim $WORKWARRIOR_BASE/.config/github-sync/config.sh
 
 ## Configuration Validation
 
-The system validates configuration on load. Invalid values will trigger warnings:
+The system validates configuration on load. Invalid log levels trigger
+warnings and fall back to `INFO`. Conflict strategies fail closed because an
+unsupported policy must never silently become a write policy:
 
 ```bash
 # Invalid log level
@@ -267,7 +269,8 @@ GITHUB_SYNC_LOG_LEVEL="INVALID"
 
 # Invalid conflict strategy
 GITHUB_SYNC_CONFLICT_STRATEGY="invalid"
-# Warning: Invalid conflict strategy 'invalid', using 'last_write_wins'
+# Error: unsupported conflict strategy; only last_write_wins is implemented
+# The sync command stops without selecting a winner.
 ```
 
 ## Reloading Configuration

@@ -1255,8 +1255,8 @@ EOF
   if [[ "$json_mode" -eq 1 ]]; then
     local bw_exit=0
     BUGWARRIORRC="$bugwarrior_config" \
-    BUGWARRIOR_TASKRC="$WW_SCOPE_BASE/.taskrc" \
-    BUGWARRIOR_TASKDATA="$WW_SCOPE_BASE/.task" \
+    TASKRC="$WW_SCOPE_BASE/.taskrc" \
+    TASKDATA="$WW_SCOPE_BASE/.task" \
       bugwarrior "${args[@]}" >/dev/null 2>&1 || bw_exit=$?
     local subcmd="${args[0]:-run}"
     if [[ "$bw_exit" -eq 0 ]]; then
@@ -1268,8 +1268,8 @@ EOF
   fi
 
   BUGWARRIORRC="$bugwarrior_config" \
-  BUGWARRIOR_TASKRC="$WW_SCOPE_BASE/.taskrc" \
-  BUGWARRIOR_TASKDATA="$WW_SCOPE_BASE/.task" \
+  TASKRC="$WW_SCOPE_BASE/.taskrc" \
+  TASKDATA="$WW_SCOPE_BASE/.task" \
     bugwarrior "${args[@]}"
   return $?
 }

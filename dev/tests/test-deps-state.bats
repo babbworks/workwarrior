@@ -29,6 +29,42 @@ EOF
   source "${REPO_ROOT}/lib/deps-state.sh"
 }
 
+@test "dependency state lives under the active instance, not the source checkout" {
+  unset WW_DEPS_STATE
+  export WW_BASE="${BATS_TEST_TMPDIR}/source-checkout"
+  export WORKWARRIOR_BASE="${BATS_TEST_TMPDIR}/instance-data"
+  run deps_state_path
+  [ "$status" -eq 0 ]
+  [ "$output" = "${WORKWARRIOR_BASE}/.state/deps.json" ]
+}
+
+@test "legacy source-checkout stamp is copied once into active instance" {
+  unset WW_DEPS_STATE
+  export WW_BASE="${BATS_TEST_TMPDIR}/legacy-source"
+  export WORKWARRIOR_BASE="${BATS_TEST_TMPDIR}/active-instance"
+  mkdir -p "${WW_BASE}/.state"
+  printf '%s\n' '{"schema":"v1","manifest":"legacy","tools":{}}' > "${WW_BASE}/.state/deps.json"
+  run deps_state_path
+  [ "$status" -eq 0 ]
+  [ "$output" = "${WORKWARRIOR_BASE}/.state/deps.json" ]
+  [ -f "$output" ]
+  run jq -r '.manifest' "$output"
+  [ "$output" = "legacy" ]
+}
+
+@test "existing active-instance dependency stamp wins over legacy source stamp" {
+  unset WW_DEPS_STATE
+  export WW_BASE="${BATS_TEST_TMPDIR}/legacy-source-existing"
+  export WORKWARRIOR_BASE="${BATS_TEST_TMPDIR}/active-instance-existing"
+  mkdir -p "${WW_BASE}/.state" "${WORKWARRIOR_BASE}/.state"
+  printf '%s\n' '{"schema":"v1","manifest":"legacy","tools":{}}' > "${WW_BASE}/.state/deps.json"
+  printf '%s\n' '{"schema":"v1","manifest":"active","tools":{}}' > "${WORKWARRIOR_BASE}/.state/deps.json"
+  run deps_state_path
+  [ "$status" -eq 0 ]
+  run jq -r '.manifest' "$output"
+  [ "$output" = "active" ]
+}
+
 trips() { [[ -f "$TRIPWIRE" ]] && wc -l < "$TRIPWIRE" | tr -d ' ' || echo 0; }
 
 # ── the stamp ────────────────────────────────────────────────────────────────

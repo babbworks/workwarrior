@@ -8,6 +8,7 @@ set -euo pipefail
 # Source shared utilities
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../../lib/core-utils.sh"
+source "$SCRIPT_DIR/../../lib/bugwarrior-integration.sh"
 
 # ============================================================================
 # CONFIGURATION
@@ -370,7 +371,10 @@ configure_github() {
 
   # --- Repo filter ---
   echo ""
-  read -p "Limit to specific repos? (comma-separated owner/repo, leave blank for all): " repos
+  read -p "Limit to specific repos in '${github_username}'? (comma-separated repo or ${github_username}/repo, leave blank for all in this namespace): " repos
+  if [[ -n "$repos" ]]; then
+    repos=$(normalize_bugwarrior_github_repositories "$repos" "$github_username") || return 1
+  fi
 
   # --- Assignment filter ---
   echo ""
@@ -404,6 +408,9 @@ service = github
 github.login = $github_login
 $token_config_line
 github.username = $github_username
+github.include_user_repos = True
+github.include_user_issues = False
+github.exclude_pull_requests = True
 github.project_template = $project_template
 github.default_priority = M
 EOF

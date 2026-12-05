@@ -6526,6 +6526,7 @@ Routes to bugwarrior (one-way pull) or github-sync (two-way):
 
   ww issues push [task-id]                          Push task changes to GitHub
   ww issues sync [task-id]                          Bidirectional sync with GitHub
+  ww issues rebaseline <task-id> --accept-current-state  Refresh comparison baseline only
   ww issues enable-sync <task-id> <issue> <repo>    Enable GitHub sync for a task
   ww issues disable-sync <task-id>                  Disable GitHub sync for a task
   ww issues status [--json]                         Show GitHub sync status
@@ -6550,7 +6551,7 @@ EOF
       WORKWARRIOR_BASE="$WORKWARRIOR_BASE" WARRIOR_PROFILE="$WARRIOR_PROFILE" \
         "$WW_BASE/services/custom/configure-issues.sh" "$@"
       ;;
-    push|sync|enable-sync|enable|disable-sync|disable|status|sync-status)
+    push|sync|enable-sync|enable|disable-sync|disable|status|sync-status|rebaseline)
       if [[ -z "${WORKWARRIOR_BASE:-}" ]]; then
         log_error "Issues service requires an active profile"
         echo "Activate a profile with: p-<profile-name>" >&2
@@ -6668,8 +6669,8 @@ EOF
       if [[ "$json_mode" -eq 1 ]]; then
         local bw_exit=0
         BUGWARRIORRC="$bugwarrior_config" \
-        BUGWARRIOR_TASKRC="$WORKWARRIOR_BASE/.taskrc" \
-        BUGWARRIOR_TASKDATA="$WORKWARRIOR_BASE/.task" \
+        TASKRC="$WORKWARRIOR_BASE/.taskrc" \
+        TASKDATA="$WORKWARRIOR_BASE/.task" \
           bugwarrior "$subcommand" "$@" >/dev/null 2>&1 || bw_exit=$?
         if [[ "$bw_exit" -eq 0 ]]; then
           echo "{\"command\":\"${subcommand}\",\"status\":\"success\"}"
@@ -6679,8 +6680,8 @@ EOF
         exit "$bw_exit"
       fi
       BUGWARRIORRC="$bugwarrior_config" \
-      BUGWARRIOR_TASKRC="$WORKWARRIOR_BASE/.taskrc" \
-      BUGWARRIOR_TASKDATA="$WORKWARRIOR_BASE/.task" \
+      TASKRC="$WORKWARRIOR_BASE/.taskrc" \
+      TASKDATA="$WORKWARRIOR_BASE/.task" \
         bugwarrior "$subcommand" "$@"
       ;;
   esac

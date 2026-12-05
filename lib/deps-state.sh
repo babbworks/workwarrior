@@ -27,8 +27,29 @@ source "$(dirname "${BASH_SOURCE[0]}")/deps-manifest.sh" 2>/dev/null || true
 
 # Per-instance. .state/ is runtime state and is gitignored.
 deps_state_path() {
-  local base="${WW_BASE:-${WORKWARRIOR_BASE:-$HOME/ww}}"
-  printf '%s\n' "${WW_DEPS_STATE:-${base}/.state/deps.json}"
+  # Dependency truth belongs to the installed Workwarrior instance/profile,
+  # not the source/runtime checkout. WW_BASE points at code and may be
+  # immutable (for example, a versioned release or read-only worktree).
+  local base="${WORKWARRIOR_BASE:-${WW_BASE:-$HOME/ww}}"
+  local target="${WW_DEPS_STATE:-${base}/.state/deps.json}"
+  # Before WORKWARRIOR_BASE took precedence, stamps could be written into the
+  # source checkout. Move that non-secret version/path snapshot once to the
+  # active instance, atomically, when no instance stamp exists yet.
+  if [[ -z "${WW_DEPS_STATE:-}" && -n "${WORKWARRIOR_BASE:-}" && -n "${WW_BASE:-}" && "${WORKWARRIOR_BASE}" != "${WW_BASE}" ]]; then
+    local legacy="${WW_BASE}/.state/deps.json"
+    if [[ ! -e "${target}" && -f "${legacy}" ]]; then
+      mkdir -p "$(dirname "${target}")" 2>/dev/null || true
+      if [[ -d "$(dirname "${target}")" ]]; then
+        local tmp="${target}.migrate.$$"
+        if cp "${legacy}" "${tmp}" 2>/dev/null; then
+          chmod 600 "${tmp}" 2>/dev/null || true
+          mv -n "${tmp}" "${target}" 2>/dev/null || true
+          [[ -e "${tmp}" ]] && rm -f "${tmp}"
+        fi
+      fi
+    fi
+  fi
+  printf '%s\n' "${target}"
 }
 
 # The stamp is invalidated when the MANIFEST changes — otherwise raising a floor in

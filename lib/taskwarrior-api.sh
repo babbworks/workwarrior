@@ -52,15 +52,24 @@ tw_update_task() {
         return 1
     fi
     
-    # Build modify command - TaskWarrior syntax is: task <uuid> modify <field>:<value>
-    local result
+    # TaskWarrior parses spaces and operators inside field values unless the
+    # value is wrapped in its own quotes (shell quoting alone is not enough).
+    local result assignment
     if [[ -z "${field_value}" ]]; then
         # Remove field (empty value)
-        result=$(task "${task_uuid}" modify "${field_name}:" 2>&1)
+        assignment="${field_name}:"
     else
-        # Set field value
-        result=$(task "${task_uuid}" modify "${field_name}:${field_value}" 2>&1)
+        if [[ "${field_value}" != *"'"* ]]; then
+            assignment="${field_name}:'${field_value}'"
+        elif [[ "${field_value}" != *'"'* ]]; then
+            assignment="${field_name}:\"${field_value}\""
+        else
+            echo "Error: Cannot safely quote TaskWarrior value containing both quote types for ${field_name}" >&2
+            return 1
+        fi
     fi
+
+    result=$(task "${task_uuid}" modify "${assignment}" 2>&1)
     
     local exit_code=$?
     
@@ -70,6 +79,15 @@ tw_update_task() {
     fi
     
     return 0
+}
+
+# Check whether a named UDA is configured before attempting to write it.
+# TaskWarrior treats unknown UDA assignments as description text, which can
+# silently replace a task title if callers do not guard mapped fields.
+tw_has_uda() {
+    local uda_name="$1"
+    [[ -n "${uda_name}" ]] || return 1
+    task _show 2>/dev/null | grep -Fq "uda.${uda_name}.type="
 }
 
 # Update multiple task fields at once
