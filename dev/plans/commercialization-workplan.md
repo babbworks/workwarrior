@@ -159,7 +159,7 @@ depends: —
 
 ## Goal
 
-Docs reference `/Users/mp/Documents/Vaults/babb/repos/ww/`, `~/wwv02`, `~/ww-dev`, and a 23-profile production instance. A fresh user (or customer evaluator) on Linux has zero profiles and none of these paths. Replace with `$WORKWARRIOR_BASE`-relative, single-instance-first documentation; keep the three-instance pattern as an explicitly labeled "maintainer workflow" appendix.
+Docs reference machine-specific checkout and instance paths, and a 23-profile production instance. A fresh user (or customer evaluator) on Linux has zero profiles and none of these paths. Replace with `$WORKWARRIOR_BASE`-relative, single-instance-first documentation; keep the three-instance pattern as an explicitly labeled "maintainer workflow" appendix.
 
 ## Acceptance Criteria
 
