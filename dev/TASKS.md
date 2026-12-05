@@ -242,3 +242,8 @@ Full policy: `fragility-register.md`
 ## ABC operational integration — 2026-11-05
 
 Owner-authorized local fork work: qualify transactional operational events, native bindings and assignment/attempt/return semantics before stronger company integration. TASK-OPS-001 owns the scoped backend. ABC owns company commitments and its adapter/UI; MAKE owns Dispatch integrity and its independent research/Join decisions. No production-instance sync, release or timer activation is part of this increment. Historical stream/card claims above retain their original context; the 2026-11-05 investigation found actor-pairing, derived-feedback and output-contract gaps.
+
+
+## Recovery and consolidation (2026-12-05)
+
+See [TASK-RECOVERY-001](tasks/cards/TASK-RECOVERY-001.md) for the recovery scope and verification. Recovered commercialization cards remain proposals; this recovery does not dispatch them.
