@@ -1,0 +1,5 @@
+lab,ref,how
+2026-12-06-rich-textual-and-gum-dashboards-codex,file:dev/testing/README.md,changes
+2026-12-06-rich-textual-and-gum-dashboards-codex,file:dev/testing/gum-tui/dashboard.sh,changes
+2026-12-06-rich-textual-and-gum-dashboards-codex,file:dev/testing/rich-tui/dashboard.py,changes
+2026-12-06-rich-textual-and-gum-dashboards-codex,file:dev/testing/textual-tui/app.py,changes
