@@ -262,3 +262,4 @@ CI runs on every push: smoke tests, 13 targeted BATS suites, identity gate, and 
 - `dev/schemas/` — data contracts
 
 - [WorkWarrior and WebWarrior compatibility](docs/webwarrior-compatibility.md)
+- [Dashboard experiments](labs/2026-12-06-rich-textual-and-gum-dashboards-codex/README.md) — preserved Rich, Textual and Gum prototypes; the comparison remains open and no approach has been selected. The captured examples are under the lab's `files/` directory.
