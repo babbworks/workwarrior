@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-06-rich-textual-and-gum-dashboards-codex",
+  "title": "Rich Textual and Gum dashboards",
+  "question": "Which terminal dashboard approach best fits WorkWarrior across capability, maintainability, and everyday use?",
+  "author": "codex",
+  "created": "2026-12-06",
+  "kind": "changes",
+  "base": {
+    "commit": "14b9f7d73542ac1e6b56f24c24f759b8a8594cfd",
+    "from": null
+  },
+  "removed": [],
+  "engages": [
+    {
+      "ref": "file:dev/testing/README.md",
+      "how": "changes",
+      "auto": true
+    },
+    {
+      "ref": "file:dev/testing/gum-tui/dashboard.sh",
+      "how": "changes",
+      "auto": true
+    },
+    {
+      "ref": "file:dev/testing/rich-tui/dashboard.py",
+      "how": "changes",
+      "auto": true
+    },
+    {
+      "ref": "file:dev/testing/textual-tui/app.py",
+      "how": "changes",
+      "auto": true
+    }
+  ],
+  "project": "workwarrior"
+}
